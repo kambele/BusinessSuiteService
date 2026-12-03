@@ -1243,26 +1243,35 @@ Public Class Service1
                 Return False
             End If
 
-            If currentRole.Value = lastRole.Value Then
+            Dim sameRole = currentRole.Value = lastRole.Value
+            Dim assigningType = (processType.assigning_type & String.Empty).Trim()
+            Dim usesRoleClusters = assigningType.Equals("User Cluster", StringComparison.OrdinalIgnoreCase)
+            Dim requireClusterCoverage = RequiresNextStageClusterCoverage(taskRow, definition, assigningType)
+
+            If sameRole AndAlso Not requireClusterCoverage Then
                 Return AssignAutoTask(taskRow, lastTask.assigned_to.Value, assignmentPage, "last completed task user for the same role")
             End If
 
-            Dim assigningType = (processType.assigning_type & String.Empty).Trim()
-            If assigningType.Equals("User Cluster", StringComparison.OrdinalIgnoreCase) Then
+            If usesRoleClusters Then
                 Dim cluster = FindRoleClusterForPreviousUser(processRow, lastRole.Value, lastTask.assigned_to.Value)
                 If cluster IsNot Nothing Then
+                    If sameRole AndAlso AssignAutoTask(taskRow, lastTask.assigned_to.Value, assignmentPage, "last completed task user in an eligible role cluster") Then Return True
+
                     If processType.supervisory_role = currentRole Then
                         Dim supervisorId = SelectRoleClusterSupervisor(cluster, taskRow)
                         If supervisorId.HasValue AndAlso AssignAutoTask(taskRow, supervisorId.Value, assignmentPage, "balanced supervisor of the last completed task role cluster") Then Return True
                     End If
                     If cluster.next_cluster.HasValue Then
                         Dim nextCluster = db.role_clusters.FirstOrDefault(Function(value) value.id = cluster.next_cluster.Value AndAlso Not value.is_deleted)
-                        If nextCluster IsNot Nothing AndAlso nextCluster.role = currentRole AndAlso RoleClusterMatchesApplication(nextCluster, processRow) Then
+                        If nextCluster IsNot Nothing AndAlso nextCluster.role = currentRole AndAlso
+                           (Not requireClusterCoverage OrElse RoleClusterIsInDateWindow(nextCluster, Date.Today)) AndAlso
+                           RoleClusterMatchesApplication(nextCluster, processRow) Then
                             Dim nextUser = SelectRoleClusterUser(nextCluster, taskRow)
                             If nextUser.HasValue AndAlso AssignAutoTask(taskRow, nextUser.Value, assignmentPage, "next role cluster from the last completed task") Then Return True
                         End If
                     End If
                 End If
+                ' If reassignment broke cluster continuity, the caller pools eligible users for the next task role.
             ElseIf assigningType.Equals("User Portfolio", StringComparison.OrdinalIgnoreCase) Then
                 Dim portfolio = FindPortfolioForPreviousUser(processRow, lastRole.Value, lastTask.assigned_to.Value)
                 If portfolio IsNot Nothing AndAlso processType.supervisory_role = currentRole AndAlso portfolio.portfolio_supervisor.HasValue Then
@@ -1297,6 +1306,7 @@ Public Class Service1
                 Case ClusterAssignmentResult.Assigned
                     Return True
                 Case ClusterAssignmentResult.NoCandidate
+                    If RequiresNextStageClusterCoverage(taskRow, definition, assigningType) Then Return False
                     log("  | >> No role-cluster candidate was found; checking user portfolios.")
                     Return TryAssignFromUserPortfolio(taskRow, definition, processRow, assignmentPage)
                 Case Else
@@ -1306,6 +1316,13 @@ Public Class Service1
             LogFailure("Assignment from application ownership", ex, "task " & taskRow.id.ToString(CultureInfo.InvariantCulture))
             Return False
         End Try
+    End Function
+
+    Private Shared Function RequiresNextStageClusterCoverage(ByVal taskRow As task,
+                                                             ByVal definition As task_definitions,
+                                                             ByVal assigningType As String) As Boolean
+        Return assigningType.Equals("User Cluster", StringComparison.OrdinalIgnoreCase) AndAlso
+            taskRow.sort_order.GetValueOrDefault(definition.sort_order.GetValueOrDefault()) > 2
     End Function
 
     Private Function AssignFromRoleClusters(ByVal taskRow As task,
@@ -1328,8 +1345,7 @@ Public Class Service1
         Dim clusters = db.role_clusters.
             Where(Function(value) Not value.is_deleted AndAlso value.role = roleId.Value AndAlso value.division = divisionId.Value).
             ToList().
-            Where(Function(value) (Not value.start_date.HasValue OrElse value.start_date.Value.Date <= today) AndAlso
-                                   (Not value.end_date.HasValue OrElse value.end_date.Value.Date >= today) AndAlso
+            Where(Function(value) RoleClusterIsInDateWindow(value, today) AndAlso
                                    CsvContains(value.entity_groups, processRow.entity_type.Value) AndAlso
                                    RoleClusterMatchesFormType(value, processFormType)).
             OrderBy(Function(value) ParseCsvIds(value.entity_groups).Count).
@@ -1376,7 +1392,7 @@ Public Class Service1
             If result <> ClusterAssignmentResult.NoCandidate Then Return result
         End If
 
-        log("  | >> No assignable role-cluster user found for division " & divisionId.Value.ToString(CultureInfo.InvariantCulture) & ", role " & roleId.Value.ToString(CultureInfo.InvariantCulture) & ", and entity type " & processRow.entity_type.Value.ToString(CultureInfo.InvariantCulture) & ".")
+        log($"  | >> No eligible cluster user for task {taskRow.id}: division={divisionId.Value}, role={roleId.Value}, entity group={processRow.entity_type.Value}, form type={processFormType}.")
         Return ClusterAssignmentResult.NoCandidate
     End Function
 
@@ -1467,8 +1483,7 @@ Public Class Service1
             Where(Function(value) Not value.is_deleted AndAlso value.role = roleId AndAlso value.division = divisionId.Value).
             OrderBy(Function(value) value.id).
             ToList().
-            FirstOrDefault(Function(value) (Not value.start_date.HasValue OrElse value.start_date.Value.Date <= today) AndAlso
-                                           (Not value.end_date.HasValue OrElse value.end_date.Value.Date >= today) AndAlso
+            FirstOrDefault(Function(value) RoleClusterIsInDateWindow(value, today) AndAlso
                                            CsvContains(value.entity_groups, processRow.entity_type.Value) AndAlso
                                            RoleClusterMatchesFormType(value, processFormType) AndAlso
                                            (CsvContains(value.cluster_users, userId) OrElse CsvContains(value.cluster_alternative_users, userId) OrElse CsvContains(value.cluster_supervisors, userId) OrElse value.cluster_supervisor = userId))
@@ -1555,6 +1570,11 @@ Public Class Service1
             Return cluster.cluster_supervisor.Value
         End If
         Return Nothing
+    End Function
+
+    Private Shared Function RoleClusterIsInDateWindow(ByVal cluster As role_clusters, ByVal today As Date) As Boolean
+        Return (Not cluster.start_date.HasValue OrElse cluster.start_date.Value.Date <= today) AndAlso
+               (Not cluster.end_date.HasValue OrElse cluster.end_date.Value.Date >= today)
     End Function
 
     Private Function RoleClusterMatchesApplication(ByVal cluster As role_clusters, ByVal processRow As process) As Boolean
