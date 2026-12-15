@@ -607,7 +607,7 @@ Public Class Service1
 
 
             'For Each td In db.process_types.Where(Function(f) f.is_deleted = False And Not f.form_type Is Nothing And Not f.process_definition Is Nothing And Not f.entity_group Is Nothing And f.form_type > 0 And f.entity_group > 0)
-            For Each td In db.process_types.Where(Function(f) f.is_deleted = False And Not f.form_type Is Nothing And Not f.process_definition Is Nothing And f.form_type > 0)
+            For Each td In db.process_types.Where(Function(f) Not f.is_deleted AndAlso f.enable_auto_assign = True AndAlso f.process_definition.HasValue AndAlso f.form_type.HasValue AndAlso f.form_type.Value > 0)
                 log("           >> Checking: " & td.name)
 
 
