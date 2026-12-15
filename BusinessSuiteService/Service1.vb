@@ -613,7 +613,12 @@ Public Class Service1
 
                 Dim pdef = db.process_definitions.Single(Function(f) f.id = td.process_definition)
 
-                If pdef.active = True Then
+                If pdef.active = True AndAlso Not pdef.is_deleted Then
+                    Dim definitionStart = startDate
+                    If pdef.submission_start_from.HasValue Then
+                        definitionStart = If(pdef.submission_start_from.Value.Date > startDate, pdef.submission_start_from.Value.Date, startDate)
+                    End If
+                    If definitionStart >= endDate Then Continue For
                     Dim groups As New List(Of Integer)
                     If Not td.entity_group Is Nothing And td.entity_group > 0 Then
                         groups.Add(td.entity_group)
@@ -638,7 +643,7 @@ Public Class Service1
                                 log("           >>  Entity Type: " & entity_type.name & " (" & entity_type.entity_group_id & ")")
                                 log("           >>  Form Type: " & form.form_name & " (" & form.form_type_id & ")")
                                 Try
-                                    Dim packs = db.GetBusinessSuiteSubmissionPacks2(startDate, endDate, form.form_type_id, entity_type.entity_group_id).ToList()
+                                    Dim packs = db.GetBusinessSuiteSubmissionPacks2(definitionStart, endDate, form.form_type_id, entity_type.entity_group_id).ToList()
 
                                     'Protect the loader from duplicate rows produced by submission-pack joins.
                                     'A reference must only be considered once for a given process type and entity group.
@@ -648,8 +653,12 @@ Public Class Service1
                                     End If
 
                                     For Each s In uniquePacks
+                                        ' SQL receives dates; retain an exact check in case the configured cutoff includes a time.
+                                        If Not s.submitted_on.HasValue OrElse
+                                           (pdef.submission_start_from.HasValue AndAlso s.submitted_on.Value < pdef.submission_start_from.Value) Then Continue For
                                         'log("           >> Found: " & s.reference & " - " & s.submission_pack_name)
-                                        If Not db.processes.Any(Function(f) f.external_reference = s.reference And f.is_deleted = False And f.activity_type = td.id) Then
+                                        ' An ERS reference belongs to one active application, even when multiple type mappings match it.
+                                        If Not db.processes.Any(Function(f) f.external_reference = s.reference And f.is_deleted = False) Then
 
                                             log("      <><> Checking Condition: " & form.form_name & " - " & s.reference & " - " & s.submission_pack_name)
 
