@@ -122,6 +122,69 @@ WHERE first_tasks.loading_date IS NOT NULL
         End Using
     End Function
 
+    'Monitoring is optional and must never prevent the workflow from running.
+    Public Shared Sub RecordWorkflowCycle(connection As SqlConnection, finished As Boolean,
+                                         durationMilliseconds As Long, failedStep As String)
+        Const sql As String =
+"IF OBJECT_ID(N'dbo.system_workflow_heartbeat', N'U') IS NULL RETURN;
+IF @finished = 0
+BEGIN
+    UPDATE dbo.system_workflow_heartbeat
+    SET started_on = GETDATE(), cycle_status = 'Running', poll_seconds = @poll
+    WHERE service_name = 'Business Suite Workflow';
+    IF @@ROWCOUNT = 0
+        INSERT dbo.system_workflow_heartbeat (service_name, started_on, cycle_status, poll_seconds)
+        VALUES ('Business Suite Workflow', GETDATE(), 'Running', @poll);
+END
+ELSE
+    UPDATE dbo.system_workflow_heartbeat
+    SET completed_on = GETDATE(), cycle_status = CASE WHEN @step IS NULL THEN 'Completed' ELSE 'Step failed' END,
+        duration_ms = @duration, last_failed_step = @step
+    WHERE service_name = 'Business Suite Workflow';"
+        Try
+            Using command As New SqlCommand(sql, connection)
+                command.CommandTimeout = 3
+                command.Parameters.Add("@finished", SqlDbType.Bit).Value = finished
+                command.Parameters.Add("@duration", SqlDbType.BigInt).Value = durationMilliseconds
+                command.Parameters.Add("@poll", SqlDbType.Int).Value = CInt(Math.Min(86400, PollInterval.TotalSeconds))
+                command.Parameters.Add("@step", SqlDbType.VarChar, 80).Value = If(failedStep Is Nothing, CType(DBNull.Value, Object), failedStep)
+                command.ExecuteNonQuery()
+            End Using
+        Catch ex As SqlException
+            'The existing application/database diagnostics remain the fallback.
+        Catch ex As InvalidOperationException
+            'Do not mask an interrupted workflow if the connection has closed.
+        End Try
+    End Sub
+
+    Public Shared Sub RecordAutomaticAssignment(taskId As Long, userId As Long, clusterId As Long?)
+        Const sql As String =
+"IF OBJECT_ID(N'dbo.system_assignment_routes', N'U') IS NULL RETURN;
+INSERT dbo.system_assignment_routes (task_id, assigned_on, process_id, user_id, cluster_id, route_source)
+SELECT t.id, t.date_assigned, t.process, t.assigned_to, @cluster, 'Workflow service'
+FROM dbo.tasks AS t
+WHERE t.id = @task AND t.process IS NOT NULL AND t.is_deleted = 0 AND t.assigned_to = @user
+  AND t.date_assigned BETWEEN DATEADD(minute, -5, GETDATE()) AND GETDATE()
+  AND NOT EXISTS (
+      SELECT 1 FROM dbo.system_assignment_routes AS e WHERE e.task_id = t.id AND e.assigned_on = t.date_assigned
+  );"
+        Try
+            Dim settings = New SqlConnectionStringBuilder(ConfigurationManager.AppSettings.Get("DB")) With {.ConnectTimeout = 3}
+            Using connection As New SqlConnection(settings.ConnectionString), command As New SqlCommand(sql, connection)
+                command.CommandTimeout = 3
+                command.Parameters.Add("@task", SqlDbType.BigInt).Value = taskId
+                command.Parameters.Add("@user", SqlDbType.BigInt).Value = userId
+                command.Parameters.Add("@cluster", SqlDbType.BigInt).Value = If(clusterId.HasValue, CType(clusterId.Value, Object), DBNull.Value)
+                connection.Open()
+                command.ExecuteNonQuery()
+            End Using
+        Catch ex As SqlException
+            'Do not retry or undo a successful assignment because monitoring is unavailable.
+        Catch ex As InvalidOperationException
+            'An unavailable connection must not interrupt actual task routing.
+        End Try
+    End Sub
+
     Public Shared Function UpdateMissingTaskSortOrders(connection As SqlConnection) As Integer
         Const sql As String =
 ";WITH task_order AS

@@ -20,6 +20,7 @@ Public Class Service1
     Public t2 As Thread
     Private ReadOnly stopSignal As New ManualResetEventSlim(False)
     Private Shared ReadOnly workflowLog As ServiceLog = ServiceLog.FromSettings()
+    Private lastFailedWorkflowStep As String
 
     Private Const ConnString As String =
         "Server=YOUR_SERVER;Database=BusinessSuite;Trusted_Connection=True;TrustServerCertificate=True;"
@@ -862,49 +863,16 @@ Public Class Service1
                     If runLock Is Nothing Then
                         log("Workflow cycle skipped because another service instance is running.")
                     Else
-                        ResetDataContexts()
-
-                        If ServiceRuntime.IsEnabled("SynchronizeLoadingDates", True) Then
-                            RunStep("SynchronizeLoadingDates", Sub()
-                                                                   Dim updatedRows = ServiceRuntime.SynchronizeLoadingDates(runLock)
-                                                                   If updatedRows > 0 Then workflowLog.Write(WorkflowLogLevel.Info, $"SynchronizeLoadingDates: updated={updatedRows}.")
-                                                               End Sub)
-                        End If
-
-                        If ServiceRuntime.IsEnabled("UpdateTaskSortOrder") Then
-                            RunStep("UpdateTaskSortOrder", Sub()
-                                                               Dim updatedRows = ServiceRuntime.UpdateMissingTaskSortOrders(runLock)
-                                                               If updatedRows > 0 Then workflowLog.Write(WorkflowLogLevel.Info, $"UpdateTaskSortOrder: updated={updatedRows}.")
-                                                           End Sub)
-                        End If
-
-                        If ServiceRuntime.IsEnabled("ExecuteAutoAssignRun") Then
-                            RunStep("ExecuteAutoAssignRun", AddressOf ExecuteAutoAssignRun)
-                        End If
-
-                        If ServiceRuntime.IsEnabled("CheckResubmissionExecute") Then
-                            RunStep("CheckResubmissionExecute", AddressOf CheckResubmissionExecute)
-                        End If
-
-                        If ServiceRuntime.IsEnabled("CheckReturnApplicationExceeding7days") Then
-                            RunStep("CheckReturnApplicationExceeding7days", AddressOf CheckReturnApplicationExceeding7days)
-                        End If
-
-                        If ServiceRuntime.IsEnabled("CheckReturnedExecute") Then
-                            RunStep("CheckReturnedExecute", AddressOf CheckReturnedExecute)
-                        End If
-
-                        If ServiceRuntime.IsEnabled("CheckAnnualCancellations") Then
-                            RunStep("CheckAnnualCancellations", AddressOf CheckAnnualCancellations)
-                        End If
-
-                        If ServiceRuntime.IsEnabled("Update") Then
-                            RunStep("Update", AddressOf Update)
-                        End If
-
-                        If ServiceRuntime.IsEnabled("TrackStatusChange", True) Then
-                            RunStep("TrackStatusChange", Sub() TrackStatusChange(runLock))
-                        End If
+                        lastFailedWorkflowStep = Nothing
+                        ServiceRuntime.RecordWorkflowCycle(runLock, False, 0, Nothing)
+                        Try
+                            ExecuteWorkflowCycle(runLock)
+                        Catch
+                            lastFailedWorkflowStep = "Workflow cycle"
+                            Throw
+                        Finally
+                            ServiceRuntime.RecordWorkflowCycle(runLock, True, cycleTimer.ElapsedMilliseconds, lastFailedWorkflowStep)
+                        End Try
                     End If
                 End Using
             Catch ex As Exception
@@ -927,7 +895,52 @@ Public Class Service1
         DisposeDataContexts()
         workflowLog.Write(WorkflowLogLevel.Info, "Workflow service stopped.")
         workflowLog.Close()
+    End Sub
 
+    Private Sub ExecuteWorkflowCycle(runLock As SqlConnection)
+        ResetDataContexts()
+
+        If ServiceRuntime.IsEnabled("SynchronizeLoadingDates", True) Then
+            RunStep("SynchronizeLoadingDates", Sub()
+                                                   Dim updatedRows = ServiceRuntime.SynchronizeLoadingDates(runLock)
+                                                   If updatedRows > 0 Then workflowLog.Write(WorkflowLogLevel.Info, $"SynchronizeLoadingDates: updated={updatedRows}.")
+                                               End Sub)
+        End If
+
+        If ServiceRuntime.IsEnabled("UpdateTaskSortOrder") Then
+            RunStep("UpdateTaskSortOrder", Sub()
+                                               Dim updatedRows = ServiceRuntime.UpdateMissingTaskSortOrders(runLock)
+                                               If updatedRows > 0 Then workflowLog.Write(WorkflowLogLevel.Info, $"UpdateTaskSortOrder: updated={updatedRows}.")
+                                           End Sub)
+        End If
+
+        If ServiceRuntime.IsEnabled("ExecuteAutoAssignRun") Then
+            RunStep("ExecuteAutoAssignRun", AddressOf ExecuteAutoAssignRun)
+        End If
+
+        If ServiceRuntime.IsEnabled("CheckResubmissionExecute") Then
+            RunStep("CheckResubmissionExecute", AddressOf CheckResubmissionExecute)
+        End If
+
+        If ServiceRuntime.IsEnabled("CheckReturnApplicationExceeding7days") Then
+            RunStep("CheckReturnApplicationExceeding7days", AddressOf CheckReturnApplicationExceeding7days)
+        End If
+
+        If ServiceRuntime.IsEnabled("CheckReturnedExecute") Then
+            RunStep("CheckReturnedExecute", AddressOf CheckReturnedExecute)
+        End If
+
+        If ServiceRuntime.IsEnabled("CheckAnnualCancellations") Then
+            RunStep("CheckAnnualCancellations", AddressOf CheckAnnualCancellations)
+        End If
+
+        If ServiceRuntime.IsEnabled("Update") Then
+            RunStep("Update", AddressOf Update)
+        End If
+
+        If ServiceRuntime.IsEnabled("TrackStatusChange", True) Then
+            RunStep("TrackStatusChange", Sub() TrackStatusChange(runLock))
+        End If
     End Sub
 
     Private Sub RunStep(stepName As String, work As Action)
@@ -938,6 +951,7 @@ Public Class Service1
             work()
             log(stepName & ": Completed in " & timer.Elapsed.ToString("c"))
         Catch ex As Exception
+            lastFailedWorkflowStep = stepName
             LogFailure(stepName, ex)
         End Try
     End Sub
@@ -1264,11 +1278,11 @@ Public Class Service1
             If usesRoleClusters Then
                 Dim cluster = FindRoleClusterForPreviousUser(processRow, lastRole.Value, lastTask.assigned_to.Value)
                 If cluster IsNot Nothing Then
-                    If sameRole AndAlso AssignAutoTask(taskRow, lastTask.assigned_to.Value, assignmentPage, "last completed task user in an eligible role cluster") Then Return True
+                    If sameRole AndAlso AssignAutoTask(taskRow, lastTask.assigned_to.Value, assignmentPage, "last completed task user in an eligible role cluster", cluster.id) Then Return True
 
                     If processType.supervisory_role = currentRole Then
                         Dim supervisorId = SelectRoleClusterSupervisor(cluster, taskRow)
-                        If supervisorId.HasValue AndAlso AssignAutoTask(taskRow, supervisorId.Value, assignmentPage, "balanced supervisor of the last completed task role cluster") Then Return True
+                        If supervisorId.HasValue AndAlso AssignAutoTask(taskRow, supervisorId.Value, assignmentPage, "balanced supervisor of the last completed task role cluster", cluster.id) Then Return True
                     End If
                     If cluster.next_cluster.HasValue Then
                         Dim nextCluster = db.role_clusters.FirstOrDefault(Function(value) value.id = cluster.next_cluster.Value AndAlso Not value.is_deleted)
@@ -1276,7 +1290,7 @@ Public Class Service1
                            (Not requireClusterCoverage OrElse RoleClusterIsInDateWindow(nextCluster, Date.Today)) AndAlso
                            RoleClusterMatchesApplication(nextCluster, processRow) Then
                             Dim nextUser = SelectRoleClusterUser(nextCluster, taskRow)
-                            If nextUser.HasValue AndAlso AssignAutoTask(taskRow, nextUser.Value, assignmentPage, "next role cluster from the last completed task") Then Return True
+                            If nextUser.HasValue AndAlso AssignAutoTask(taskRow, nextUser.Value, assignmentPage, "next role cluster from the last completed task", nextCluster.id) Then Return True
                         End If
                     End If
                 End If
@@ -1394,7 +1408,7 @@ Public Class Service1
             Next
 
             Dim result = AssignEarliestClusterUser(ranked, {primary, alternatives, supervisors},
-                Function(userId, cluster) AssignAutoTask(taskRow, userId, assignmentPage, "earliest last assignment for the process definition, role cluster " & cluster.cluster_name))
+                Function(userId, cluster) AssignAutoTask(taskRow, userId, assignmentPage, "earliest last assignment for the process definition, role cluster " & cluster.cluster_name, cluster.id))
             If result = ClusterAssignmentResult.EarliestCandidatesFailed Then
                 log("  | >> The earliest role-cluster candidate(s) could not be assigned. Leaving task " & taskRow.id.ToString(CultureInfo.InvariantCulture) & " for retry.")
             End If
@@ -1636,7 +1650,8 @@ Public Class Service1
         Return userId > 0 AndAlso db.users.Any(Function(value) value.id = userId AndAlso Not value.is_deleted)
     End Function
 
-    Private Function AssignAutoTask(ByVal taskRow As task, ByVal userId As Long, ByVal assignmentPage As module_pages, ByVal source As String) As Boolean
+    Private Function AssignAutoTask(ByVal taskRow As task, ByVal userId As Long, ByVal assignmentPage As module_pages, ByVal source As String,
+                                    Optional ByVal clusterId As Long? = Nothing) As Boolean
         Dim agent = db.users.FirstOrDefault(Function(value) value.id = userId AndAlso Not value.is_deleted)
         If agent Is Nothing Then
             log("  | >> Assignment candidate " & userId.ToString(CultureInfo.InvariantCulture) & " is not an active user.")
@@ -1651,6 +1666,7 @@ Public Class Service1
             New FormValue("priority", "2")
         }
         Dim posted = PostForm(form, assignmentPage, taskRow.id.ToString(CultureInfo.InvariantCulture))
+        If posted Then ServiceRuntime.RecordAutomaticAssignment(taskRow.id, userId, clusterId)
         If posted AndAlso taskRow.process.HasValue Then
             Dim taskOrder = taskRow.sort_order.GetValueOrDefault()
             If taskOrder <= 0 AndAlso taskRow.task_definition.HasValue Then
